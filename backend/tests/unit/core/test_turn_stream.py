@@ -138,3 +138,46 @@ def test_a_second_node_cannot_interleave_with_the_reply_in_progress():
         'event: delta\ndata: {"call_id": "call-a", "text": " there"}\n\n',
         'event: delta\ndata: {"call_id": "call-c", "text": "Next"}\n\n',
     ]
+
+
+def _drain(stream):
+    frames = []
+    while not stream.queue.empty():
+        frames.append(stream.queue.get_nowait())
+    return frames
+
+
+def test_node_runs_are_sent_only_for_watched_graphs():
+    stream = TurnStream("c1")
+    tested, nested = {"nodes": []}, {"nodes": []}
+    token = current_stream.set(stream)
+    try:
+        turn_stream.emit_node_run(tested, "a", "running")
+        turn_stream.report_node_runs(tested)
+        turn_stream.emit_node_run(tested, "a", "running")
+        turn_stream.emit_node_run(nested, "b", "running")
+    finally:
+        current_stream.reset(token)
+
+    assert _drain(stream) == ['event: node\ndata: {"id": "a", "status": "running"}\n\n']
+
+
+def test_a_copy_of_a_watched_graph_is_watched_too():
+    stream = TurnStream("c1")
+    tested, subflow, other_copy = {"nodes": []}, {"nodes": []}, {"nodes": []}
+    token = current_stream.set(stream)
+    try:
+        turn_stream.report_node_runs(tested)
+        turn_stream.report_node_runs_of_copy(tested, subflow)
+        turn_stream.report_node_runs_of_copy({"nodes": []}, other_copy)
+        turn_stream.emit_node_run(subflow, "s", "completed")
+        turn_stream.emit_node_run(other_copy, "o", "completed")
+    finally:
+        current_stream.reset(token)
+
+    assert _drain(stream) == ['event: node\ndata: {"id": "s", "status": "completed"}\n\n']
+
+
+def test_node_run_helpers_are_no_ops_outside_a_stream():
+    turn_stream.report_node_runs({"nodes": []})
+    turn_stream.emit_node_run({"nodes": []}, "a", "running")

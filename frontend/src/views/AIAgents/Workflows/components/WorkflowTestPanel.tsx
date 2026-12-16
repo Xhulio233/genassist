@@ -55,6 +55,8 @@ import { getAudioUrl, stripAudioDataForDisplay } from "../hooks/useAudioTest";
 import { STTAudioInput } from "./TestInputFields";
 import JsonViewer from "@/components/JsonViewer";
 import NodeExecutionView from "./execution/NodeExecutionView";
+import LiveRunView from "./execution/LiveRunView";
+import { useLiveRun } from "../hooks/useLiveRun";
 import { collectRunOutputs, resumedRunWorkflow } from "../utils/executionView";
 import { FallbackRatesNotice } from "./FallbackRatesNotice";
 import { TrainingJobProgress } from "./TrainingJobProgress";
@@ -145,6 +147,8 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
   useEffect(() => () => testAbortRef.current?.abort(), []);
   // A run aborted because a new one started must not reset the new run's state.
   const isCurrentRun = (signal: AbortSignal) => testAbortRef.current?.signal === signal;
+  // The run in progress, shown live on the graph as the server reports each node.
+  const { liveRun, start: startLiveRun, stop: stopLiveRun } = useLiveRun();
   const [response, setResponse] = useState<WorkflowTestResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [audioData, setAudioData] = useState<{ data: string; format: string } | null>(null);
@@ -456,6 +460,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
     }
 
     const signal = startTestRun();
+    const onNodeRun = startLiveRun();
     setTesting(true);
     setError(null);
     setResponse(null);
@@ -516,7 +521,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
           input_data: parsedInputs,
           workflow: workflow,
         },
-        { onTrainingProgress: setTrainingJob, signal }
+        { onTrainingProgress: setTrainingJob, signal, onNodeRun }
       );
 
       if (!res) {
@@ -543,6 +548,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
       if (isCurrentRun(signal)) {
         setTesting(false);
         setTrainingJob(null);
+        stopLiveRun();
       }
     }
   };
@@ -552,6 +558,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
     if (!workflow || !pausedThreadId || !pausedFormSchema) return;
 
     const signal = startTestRun();
+    const onNodeRun = startLiveRun();
     setTesting(true);
     setError(null);
 
@@ -578,7 +585,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
           },
           workflow: workflow,
         },
-        { onTrainingProgress: setTrainingJob, signal }
+        { onTrainingProgress: setTrainingJob, signal, onNodeRun }
       );
 
       if (!res) {
@@ -612,6 +619,7 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
       if (isCurrentRun(signal)) {
         setTesting(false);
         setTrainingJob(null);
+        stopLiveRun();
       }
     }
   };
@@ -1212,11 +1220,14 @@ const WorkflowTestPanel: React.FC<WorkflowTestPanelProps> = ({
                       testing={testing}
                       error={error}
                       workflow={workflow}
+                      liveRun={liveRun}
                     />
                   ) : testing && !response && trainingJob ? (
                     <div className="flex h-full items-center justify-center px-2">
                       <TrainingJobProgress job={trainingJob} />
                     </div>
+                  ) : testing && !response && liveRun ? (
+                    <LiveRunView liveRun={liveRun} workflow={workflow} />
                   ) : testing && !response ? (
                     <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
                       <Loader2 className="h-4 w-4 animate-spin" />

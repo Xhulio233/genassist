@@ -23,20 +23,31 @@ export interface ExecutionStatusNodeData {
   runCount?: number;
   isSlowest?: boolean;
   isSelected?: boolean;
+  /** Shown in a run still in progress: nodes yet to run are dimmed, running ones pulse. */
+  live?: boolean;
 }
 
 const ExecutionStatusNodeComponent: React.FC<NodeProps<ExecutionStatusNodeData>> = ({ id, data }) => {
   const style = STATUS_STYLES[data.status] ?? STATUS_STYLES.pending;
   const { Icon } = style;
+  const liveRunning = data.live && data.status === 'running';
 
   return (
     <div
       className={cn(
-        'relative w-[210px] rounded-lg border bg-card px-3 py-2 shadow-sm transition-shadow',
+        'relative w-[210px] rounded-lg border bg-card px-3 py-2 shadow-sm transition-[box-shadow,opacity] duration-300',
         style.nodeClass,
-        data.isSelected ? 'ring-2 ring-brand-600 ring-offset-2 shadow-md' : 'hover:shadow-md'
+        data.isSelected ? 'ring-2 ring-brand-600 ring-offset-2 shadow-md' : 'hover:shadow-md',
+        data.live && data.status === 'pending' && 'opacity-50',
+        liveRunning && 'shadow-[0_0_0_4px_rgba(59,130,246,0.18)]'
       )}
     >
+      {liveRunning && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute -inset-1.5 rounded-xl border-2 border-blue-500/70 animate-pulse motion-reduce:animate-none dark:border-blue-400/60"
+        />
+      )}
       {/* Edge handles driven by the node's own handler config (reused renderer). */}
       <HandlersRenderer id={id} data={data as unknown as NodeData} />
 

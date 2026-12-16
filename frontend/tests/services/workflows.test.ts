@@ -335,6 +335,77 @@ describe("workflows service", () => {
     await expect(testWorkflow(payload as never)).rejects.toThrow("boom");
   });
 
+  describe("testWorkflow streamed run (onNodeRun)", () => {
+    const payload = { input_data: { message: "hi" }, workflow: { id: "w" } };
+    const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    type ProgressConfig = { onDownloadProgress: (progress: { event: { target: unknown } }) => void };
+
+    /** Answers like the browser: the text grows, progress fires, then the whole text resolves. */
+    const streamAnswer = (pieces: string[]) =>
+      mockApiRequest.mockImplementationOnce((async (_method: string, _url: string, _data: unknown, config: ProgressConfig) => {
+        const listeners: (() => void)[] = [];
+        const request = {
+          responseText: "",
+          addEventListener: (_type: string, listener: () => void) => listeners.push(listener),
+        };
+        for (const piece of pieces) {
+          request.responseText += piece;
+          if (!listeners.length) config.onDownloadProgress({ event: { target: request } });
+          else listeners.forEach((listener) => listener());
+        }
+        return request.responseText;
+      }) as never);
+
+    it("asks for the stream, reports each node as it runs, and answers the done frame's result", async () => {
+      streamAnswer([
+        frame("node", { id: "in", status: "running" }),
+        frame("node", { id: "in", status: "completed", duration_ms: 3 }) + ": ping\n\n",
+        frame("done", { result: { status: "success", output: "hi" } }),
+      ]);
+      const events: unknown[] = [];
+
+      const result = await testWorkflow(payload as never, { onNodeRun: (event) => events.push(event) });
+
+      expect(result).toEqual({ status: "success", output: "hi" });
+      expect(events).toEqual([
+        { id: "in", status: "running" },
+        { id: "in", status: "completed", duration_ms: 3 },
+      ]);
+      const config = mockApiRequest.mock.calls[0][3] as Record<string, unknown>;
+      expect(config.headers).toEqual({ "X-Keepalive": "1", Accept: "text/event-stream" });
+      expect(config.adapter).toBe("xhr");
+    });
+
+    it("throws the error frame's envelope like a kept-alive error", async () => {
+      streamAnswer([frame("node", { id: "in", status: "running" }), frame("error", { error: "boom", error_code: 500 })]);
+
+      await expect(testWorkflow(payload as never, { onNodeRun: () => {} })).rejects.toThrow("boom");
+    });
+
+    it("says the run stopped when the stream ends without its last frame", async () => {
+      streamAnswer([frame("node", { id: "in", status: "running" })]);
+
+      await expect(testWorkflow(payload as never, { onNodeRun: () => {} })).rejects.toThrow(
+        "The test run stopped before it finished"
+      );
+    });
+
+    it("takes a plain JSON answer from an API that does not stream", async () => {
+      mockApiRequest.mockResolvedValue({ status: "success" } as never);
+      const onNodeRun = vi.fn();
+
+      await expect(testWorkflow(payload as never, { onNodeRun })).resolves.toEqual({ status: "success" });
+      expect(onNodeRun).not.toHaveBeenCalled();
+    });
+
+    it("follows a training job that arrives as the done frame's result", async () => {
+      const job = { job_id: "j1", status: "succeeded", kind: "workflow", progress: {}, result: { status: "success" }, error: null };
+      streamAnswer([frame("done", { result: job })]);
+
+      await expect(testWorkflow(payload as never, { onNodeRun: () => {} })).resolves.toEqual({ status: "success" });
+    });
+  });
+
   describe("workflowRunOutcome", () => {
     const run = (status: string, extra: Record<string, unknown> = {}) => ({ status, input: "", output: "", ...extra });
 

@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any, Dict, List, Set
 
+from app.core import turn_stream
 from app.modules.workflow.engine.base_node import BaseNode
 from app.modules.workflow.engine.node_result import INPUT_REJECTED, SCRIPT_FAILED, input_rejection, node_failure
 from app.modules.workflow.engine.utils import _is_in_string_context
@@ -163,6 +164,8 @@ class ToolBuilderNode(BaseNode):
             SAVED_WORKFLOW_ID_KEY: (current_workflow.get("config") or {}).get(SAVED_WORKFLOW_ID_KEY),
         }
         workflow_engine = WorkflowEngine(workflow_config)
+        # The subflow's nodes are this canvas's nodes, so a live test run shows them too.
+        turn_stream.report_node_runs_of_copy(current_workflow, workflow_engine.workflow)
 
         state = await workflow_engine.execute_from_node(
             start_node_id=start_node_id,

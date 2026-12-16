@@ -18,6 +18,8 @@ KEEPALIVE_SECONDS = 15
 
 ActivityKind = Literal["knowledge", "tool"]
 ActivityPhase = Literal["start", "end"]
+# Where one node of a watched workflow graph is in its run (see report_node_runs).
+NodeRunStatus = Literal["running", "completed", "failed", "waiting"]
 # Called with (call_id, text) as one model call writes its reply.
 TokenSink = Callable[[str, str], None]
 
@@ -38,6 +40,23 @@ class TurnStream:
         self._screen: Literal["empty", "live", "final"] = "empty"
         self._replying_node: Optional[str] = None
         self._text_withheld = False
+        self._node_run_graphs: list[dict] = []
+
+    def report_node_runs(self, workflow: dict) -> None:
+        """
+        Send a ``node`` frame each time a node of this workflow graph starts or ends, so the
+        Studio can show a test run live. Only watched graph objects report: a sub-workflow or
+        sub-agent runs on a graph of its own, whose node ids are not on the tested canvas.
+        """
+        if not self.reports_node_runs_of(workflow):
+            self._node_run_graphs.append(workflow)
+
+    def reports_node_runs_of(self, workflow: Any) -> bool:
+        return any(workflow is graph for graph in self._node_run_graphs)
+
+    def node_run(self, workflow: Any, node_id: str, status: NodeRunStatus, **detail: Any) -> None:
+        if self.reports_node_runs_of(workflow):
+            self.emit("node", id=node_id, status=status, **detail)
 
     def withhold_text(self) -> None:
         self._text_withheld = True
@@ -118,6 +137,33 @@ def emit_step(step_id: str, kind: str, text: str, phase: ActivityPhase = "start"
     stream = current_stream.get()
     if stream is not None:
         stream.emit("step", id=step_id, kind=kind, text=text, phase=phase, detail=detail)
+
+
+def report_node_runs(workflow: dict) -> None:
+    """Watch this workflow graph's node runs in the current stream (a no-op outside one)."""
+    stream = current_stream.get()
+    if stream is not None:
+        stream.report_node_runs(workflow)
+
+
+def report_node_runs_of_copy(workflow: Any, copy: dict) -> None:
+    """
+    Watch ``copy`` too when ``workflow`` is watched: for an engine built over the same canvas
+    nodes (a Tool Builder's subflow), whose node ids are the canvas's own.
+    """
+    stream = current_stream.get()
+    if stream is not None and stream.reports_node_runs_of(workflow):
+        stream.report_node_runs(copy)
+
+
+def emit_node_run(workflow: Any, node_id: str, status: NodeRunStatus, **detail: Any) -> None:
+    """
+    Tell a stream that watches ``workflow`` (see report_node_runs) that one of its nodes
+    started, ended or paused for input. A no-op for any other graph and outside a stream.
+    """
+    stream = current_stream.get()
+    if stream is not None:
+        stream.node_run(workflow, node_id, status, **detail)
 
 
 def end_reply(node_id: str) -> None:

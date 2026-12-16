@@ -1,6 +1,7 @@
 """The Studio test routes answer at once and keep the connection busy until the run ends"""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from uuid import UUID
@@ -11,7 +12,9 @@ from fastapi.testclient import TestClient
 
 import app.api.v1.routes.workflows as route
 import app.core.keepalive_json_response as keepalive
+import app.core.turn_stream_response as turn_stream_response
 import app.modules.workflow.test_runs as test_runs
+from app.core import turn_stream
 from app.core.exceptions.error_messages import ErrorKey
 from app.core.exceptions.exception_classes import AppException
 from app.core.exceptions.exception_handler import init_error_handlers
@@ -30,9 +33,13 @@ def studio(monkeypatch):
     class FakeEngine:
         def __init__(self, workflow_config):
             self.workflow_id = workflow_config["id"]
+            self.workflow = {"nodes": workflow_config["nodes"]}
 
         async def execute_from_node(self, **kwargs):
             state.calls.append("engine")
+            turn_stream.emit_node_run(self.workflow, "in", "running")
+            turn_stream.emit_node_run({"nodes": []}, "nested", "running")
+            turn_stream.emit_node_run(self.workflow, "in", "completed", duration_ms=3)
             await asyncio.sleep(state.delay)
             if state.fail:
                 raise state.fail
@@ -65,6 +72,7 @@ def studio(monkeypatch):
     # The /test route runs the turn through run_workflow_test, which builds the router.
     monkeypatch.setattr(test_runs, "SubAgentTurnRouter", FakeTurnRouter)
     monkeypatch.setattr(keepalive, "create_tenant_request_scope", scope)
+    monkeypatch.setattr(turn_stream_response, "create_tenant_request_scope", scope)
     monkeypatch.setattr(keepalive, "KEEPALIVE_SECONDS", 0.01)
     monkeypatch.setattr(ReadAfterWriteMiddleware, "remember_write", remember)
 
@@ -323,3 +331,74 @@ def test_a_response_returned_through_keepalive_is_a_clear_error_not_its_attribut
     body = response.json()
     assert body["error_code"] == 500
     assert "raw_headers" not in response.text
+
+
+# Live run view: with Accept: text/event-stream the Studio sees each node of the tested graph as it runs
+
+STREAM = {"Accept": "text/event-stream"}
+
+
+def _events(response):
+    events = []
+    for block in response.text.split("\n\n"):
+        if block and not block.startswith(":"):
+            name, data = block.split("\n")
+            events.append((name.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+    return events
+
+
+def test_a_streamed_run_sends_the_tested_graphs_node_runs_then_the_result(studio):
+    client, state = studio
+
+    response = client.post("/test", json=TEST_BODY, headers=STREAM)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["x-accel-buffering"] == "no"
+    # The nested graph's node is not on the tested canvas, so it is not sent.
+    assert _events(response) == [
+        ("node", {"id": "in", "status": "running"}),
+        ("node", {"id": "in", "status": "completed", "duration_ms": 3}),
+        ("done", {"result": {"status": "completed"}}),
+    ]
+    assert state.calls == ["scope-enter", "engine", "scope-exit", "remember"]
+
+
+def test_a_streamed_run_failure_ends_with_its_error_envelope(studio):
+    client, state = studio
+    state.fail = RuntimeError("boom")
+
+    response = client.post("/test", json=TEST_BODY, headers=STREAM)
+
+    assert response.status_code == 200
+    assert _events(response)[-1] == ("error", {"error": "boom", "error_code": 500})
+
+
+def test_a_streamed_run_refuses_a_result_the_browser_could_not_parse(studio, monkeypatch):
+    client, _ = studio
+
+    async def nan_result(*args, **kwargs):
+        return {"score": float("nan")}
+
+    monkeypatch.setattr(route, "run_workflow_test", nan_result)
+
+    response = client.post("/test", json=TEST_BODY, headers=STREAM)
+
+    assert _events(response)[-1][0] == "error"
+
+
+def test_a_streamed_refusal_before_the_run_keeps_its_status(studio):
+    client, state = studio
+
+    response = client.post("/test", json={}, headers=STREAM)
+
+    assert response.status_code == 400
+    assert state.calls == []
+
+
+def test_a_streamed_training_run_ends_with_the_queued_job(queued_training):
+    client, _ = queued_training
+
+    response = client.post("/test", json=TRAIN_WORKFLOW_BODY, headers=STREAM)
+
+    assert _events(response) == [("done", {"result": {**QUEUED_JOB, "kind": "workflow"}})]

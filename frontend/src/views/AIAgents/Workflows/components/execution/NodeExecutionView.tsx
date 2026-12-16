@@ -15,6 +15,8 @@ import ExecutionSummary from './ExecutionSummary';
 import ExecutionGraph from './ExecutionGraph';
 import ExecutionTimeline from './ExecutionTimeline';
 import NodeDetailPanel from './NodeDetailPanel';
+import LiveRunView from './LiveRunView';
+import { LiveRun } from '../../utils/liveRun';
 
 /**
  * The "Execution" view: visualizes what happened with each node of the last test run as a
@@ -36,6 +38,8 @@ interface NodeExecutionViewProps {
   error: string | null;
   /** The workflow whose structure drives the graph. */
   workflow: Workflow | null;
+  /** The run in progress as streamed so far; shown live while `testing`. */
+  liveRun?: LiveRun | null;
 }
 
 const StateShell: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -65,7 +69,7 @@ const ToolbarButton: React.FC<{
   </button>
 );
 
-const NodeExecutionView: React.FC<NodeExecutionViewProps> = ({ response, testing, error, workflow }) => {
+const NodeExecutionView: React.FC<NodeExecutionViewProps> = ({ response, testing, error, workflow, liveRun }) => {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [showTimeline, setShowTimeline] = useState(false);
@@ -92,6 +96,14 @@ const NodeExecutionView: React.FC<NodeExecutionViewProps> = ({ response, testing
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [selectedNodeId, expanded]);
+
+  if (viewState === 'loading' && liveRun) {
+    return (
+      <div className={cn(expanded ? 'h-[82vh]' : 'h-[58vh] min-h-[420px]')}>
+        <LiveRunView liveRun={liveRun} workflow={workflow} />
+      </div>
+    );
+  }
 
   if (viewState === 'loading') {
     return (

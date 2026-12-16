@@ -29,7 +29,7 @@ from app.modules.workflow.engine.entry_nodes import is_entry_node_type
 from app.modules.workflow.engine.loops import LOOP_BODY_HANDLE
 from app.modules.workflow.engine.node_result import is_node_failure, node_failure
 from app.modules.workflow.engine.utils import describe_exception, extract_code_params, replace_config_vars
-from app.modules.workflow.engine.workflow_state import WorkflowState
+from app.modules.workflow.engine.workflow_state import WorkflowPausedException, WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +308,7 @@ class BaseNode(ABC):
         """Start node execution tracking."""
         self.execution_start_time = time.time()
         self.state.start_node_execution(self.node_id)
+        turn_stream.emit_node_run(getattr(self.state, "workflow", None), self.node_id, "running")
         logger.debug(f"Node {self.node_id} execution started")
 
     def complete_execution(self, error: Optional[str] = None) -> None:
@@ -317,6 +318,17 @@ class BaseNode(ABC):
             self.state.complete_node_execution(self.node_id, self.output_data, error)
         else:
             self.state.complete_node_execution(self.node_id, self.output_data, None)
+        duration_ms = (
+            round((self.execution_end_time - self.execution_start_time) * 1000)
+            if self.execution_start_time is not None
+            else None
+        )
+        turn_stream.emit_node_run(
+            getattr(self.state, "workflow", None),
+            self.node_id,
+            "failed" if error else "completed",
+            duration_ms=duration_ms,
+        )
         logger.debug(f"Node {self.node_id} execution completed")
 
     def get_execution_time(self) -> float:
@@ -621,6 +633,10 @@ class BaseNode(ABC):
                     # unchanged: no node output was stored and the envelope carries no
                     # `next_nodes` key.
                     return node_failure(error_msg, code=500)
+        except WorkflowPausedException:
+            # Paused for a person's input (Human in the Loop): it has neither ended nor failed.
+            turn_stream.emit_node_run(getattr(self.state, "workflow", None), self.node_id, "waiting")
+            raise
         finally:
             record_workflow_node_duration(self.get_type(), time.perf_counter() - t0, success)
             _emit_node_activity(self.get_type(), "end")

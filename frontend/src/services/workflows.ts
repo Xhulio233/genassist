@@ -1,6 +1,7 @@
 import { apiRequest, API_WORKFLOW_TEST_TIMEOUT_MS } from "@/config/api";
 import { FieldSchema } from "@/interfaces/dynamicFormSchemas.interface";
 import { KEEPALIVE_HEADERS, throwIfErrorEnvelope } from "@/helpers/apiError";
+import { isNodeRunEvent, NodeRunEvent, StreamFrame, StreamFrameReader } from "@/services/workflowRunStream";
 
 import {
   Workflow,
@@ -234,6 +235,12 @@ export interface TestRunOptions {
   onTrainingProgress?: (job: TrainingJob) => void;
   /** Stops waiting for a training job (e.g. the dialog closed). The job itself keeps running. */
   signal?: AbortSignal;
+  /**
+   * Called as each node of the tested graph starts, ends or pauses for input, so the run can
+   * be shown live. Asks the server to stream the run; an API that does not stream answers
+   * as before, without calling it.
+   */
+  onNodeRun?: (event: NodeRunEvent) => void;
 }
 
 export const TRAINING_JOB_POLL_INTERVAL_MS = 2000;
@@ -342,15 +349,80 @@ const serverMessage = (error: unknown): string | null => {
   return typeof message === "string" && message.trim() ? message : null;
 };
 
+type TestAnswer = WorkflowTestResponse | TrainingJob;
+
+/** The run's last frame: `done` carries the test's answer, `error` its error envelope. */
+const answerOfStream = (ending: StreamFrame | null): TestAnswer | null => {
+  if (!ending) throw new Error("The test run stopped before it finished. Run it again.");
+  if (ending.event === "error") {
+    throwIfErrorEnvelope(ending.data);
+    throw new Error("The test run failed.");
+  }
+  return ((ending.data as { result?: TestAnswer | null } | null)?.result ?? null);
+};
+
+/**
+ * POST a whole-workflow test as a streamed run, telling `onNodeRun` about each node as the
+ * server reports it. The browser's XMLHttpRequest keeps the text received so far, so each
+ * progress event reads the frames completed since the last one; axios's own progress
+ * callback is throttled to 3 a second, so the request's progress events are read directly.
+ */
+const postStreamedTest = async (
+  endpoint: string,
+  testData: NodeTestPayload | WorkflowTestPayload,
+  onNodeRun: (event: NodeRunEvent) => void
+): Promise<TestAnswer | null> => {
+  const reader = new StreamFrameReader();
+  let ending: StreamFrame | null = null;
+  let request: { responseText: string; addEventListener: XMLHttpRequest["addEventListener"] } | null = null;
+
+  const take = (frames: StreamFrame[]) => {
+    for (const frame of frames) {
+      if (frame.event === "node" && isNodeRunEvent(frame.data)) onNodeRun(frame.data);
+      else if (frame.event === "done" || frame.event === "error") ending = frame;
+    }
+  };
+  const readReceived = () => {
+    if (request) take(reader.read(request.responseText));
+  };
+
+  const answer = await apiRequest<unknown>(
+    "POST",
+    endpoint,
+    testData as unknown as Record<string, unknown>,
+    {
+      timeout: API_WORKFLOW_TEST_TIMEOUT_MS,
+      headers: { ...KEEPALIVE_HEADERS, Accept: "text/event-stream" },
+      adapter: "xhr",
+      onDownloadProgress: (progress) => {
+        const target = progress.event?.target;
+        if (!request && typeof target?.responseText === "string" && typeof target.addEventListener === "function") {
+          request = target;
+          target.addEventListener("progress", readReceived);
+        }
+        readReceived();
+      },
+    },
+    { rethrowForbidden: true }
+  );
+
+  // An API that does not stream answers JSON (parsed by axios); an SSE body stays text.
+  if (typeof answer !== "string") return throwIfErrorEnvelope(answer as TestAnswer | null);
+  take(reader.read(answer.endsWith("\n\n") ? answer : `${answer}\n\n`));
+  return answerOfStream(ending);
+};
+
 const startTest = async (
   endpoint: string,
-  testData: NodeTestPayload | WorkflowTestPayload
-): Promise<WorkflowTestResponse | TrainingJob | null> => {
+  testData: NodeTestPayload | WorkflowTestPayload,
+  onNodeRun?: (event: NodeRunEvent) => void
+): Promise<TestAnswer | null> => {
   try {
+    if (onNodeRun) return await postStreamedTest(endpoint, testData, onNodeRun);
     // Kept alive while the test runs; an error then arrives as an error
     // envelope in the body, which throwIfErrorEnvelope throws as the same
     // { response: { status, data } } error the checks below read.
-    return await apiRequest<WorkflowTestResponse | TrainingJob>(
+    return await apiRequest<TestAnswer>(
       "POST",
       endpoint,
       testData as unknown as Record<string, unknown>,
@@ -410,7 +482,7 @@ const runTest = async (
   testData: NodeTestPayload | WorkflowTestPayload,
   options?: TestRunOptions
 ): Promise<WorkflowTestResponse | null> => {
-  const response = await startTest(endpoint, testData);
+  const response = await startTest(endpoint, testData, options?.onNodeRun);
   if (!isTrainingJob(response)) return response;
   if (response.reattached) return followEarlierJob(response, options);
   return waitForTrainingJob(

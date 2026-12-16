@@ -1,6 +1,7 @@
 """Unit tests for what a node sends to a streamed chat turn: coarse activity and reply text"""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ from app.modules.workflow.engine import base_node
 from app.modules.workflow.engine.base_node import BaseNode
 from app.modules.workflow.engine.pii_anonymizer_mixin import PIIAnonymizerMixin
 from app.modules.workflow.engine.workflow_engine import WorkflowEngine
-from app.modules.workflow.engine.workflow_state import WorkflowState
+from app.modules.workflow.engine.workflow_state import WorkflowPausedException, WorkflowState
 
 
 class _Node(BaseNode):
@@ -178,3 +179,78 @@ async def test_only_the_replying_agents_own_tools_clear_its_live_reply(stream):
         'event: activity\ndata: {"kind": "tool", "phase": "end"}\n\n',
         'event: delta\ndata: {"call_id": "call-2", "text": " shipped"}\n\n',
     ]
+
+
+# Live run view: a stream that watches the node's graph hears each node start and end
+
+
+def _node_runs(stream):
+    """The node frames sent, as their data, with any duration reduced to its type"""
+    runs = []
+    for frame in _frames(stream):
+        if frame.startswith("event: node"):
+            data = json.loads(frame.split("data: ", 1)[1])
+            if "duration_ms" in data:
+                data["duration_ms"] = type(data["duration_ms"]).__name__
+            runs.append(data)
+    return runs
+
+
+@pytest.mark.asyncio
+async def test_a_watched_graphs_node_reports_running_then_completed(stream):
+    node = _Node("routerNode")
+    stream.report_node_runs(node.state.workflow)
+
+    await node.execute()
+
+    assert _node_runs(stream) == [
+        {"id": "n1", "status": "running"},
+        {"id": "n1", "status": "completed", "duration_ms": "int"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_node_reports_failed(stream):
+    node = _Node("apiToolNode", fails=True)
+    stream.report_node_runs(node.state.workflow)
+
+    await node.execute()
+
+    assert _node_runs(stream) == [
+        {"id": "n1", "status": "running"},
+        {"id": "n1", "status": "failed", "duration_ms": "int"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_pauses_for_input_reports_waiting(stream):
+    node = _Node("humanInTheLoopNode")
+    node.process = AsyncMock(side_effect=WorkflowPausedException({"status": "awaiting_input"}))
+    stream.report_node_runs(node.state.workflow)
+
+    with pytest.raises(WorkflowPausedException):
+        await node.execute()
+
+    assert _node_runs(stream) == [{"id": "n1", "status": "running"}, {"id": "n1", "status": "waiting"}]
+
+
+def test_a_deactivated_node_of_a_watched_graph_reports_its_pass_through(stream):
+    node = _Node("knowledgeBaseNode", data={"deactivated": True})
+    stream.report_node_runs(node.state.workflow)
+
+    node.start_execution()
+    node.complete_execution()
+
+    assert _node_runs(stream) == [
+        {"id": "n1", "status": "running"},
+        {"id": "n1", "status": "completed", "duration_ms": "int"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_node_of_another_graph_reports_nothing(stream):
+    stream.report_node_runs({"nodes": []})
+
+    await _Node("routerNode").execute()
+
+    assert _node_runs(stream) == []

@@ -12,11 +12,13 @@ from fastapi_injector import Injected
 
 from app.auth.dependencies import auth, permissions
 from app.auth.utils import get_current_user_id
+from app.core import turn_stream
 from app.core.exceptions.error_messages import ErrorKey
 from app.core.exceptions.exception_classes import AppException
 from app.core.keepalive_json_response import keepalive_json
 from app.core.permissions.constants import Permissions as P
 from app.core.tenant_scope import get_tenant_context
+from app.core.turn_stream_response import stream_test_run
 from app.core.utils.string_utils import truncate_for_log
 from app.core.utils.uuid_utils import coerce_uuid
 from app.dependencies.dependency_injection import RedisString
@@ -570,6 +572,8 @@ async def test_workflow(
 
                 # Use the new engine approach
                 workflow_engine = WorkflowEngine(workflow_config)
+                # A streamed run (Accept: text/event-stream) shows the Studio each node as it runs.
+                turn_stream.report_node_runs(workflow_engine.workflow)
 
                 usage_context = WorkflowUsageContext(
                     source="workflow_test", workflow_id=coerce_uuid(saved_workflow_id), defer_capture=True
@@ -583,6 +587,8 @@ async def test_workflow(
                 logger.error(f"Error testing workflow with new engine: {e}")
                 raise HTTPException(status_code=500, detail=str(e))
 
+        if "text/event-stream" in request.headers.get("accept", ""):
+            return stream_test_run(request, run, name=f"workflow-test:{workflow_config['id']}")
         result = await keepalive_json(request, run, name=f"workflow-test:{workflow_config['id']}")
         return _answer_test(result, queued)
 

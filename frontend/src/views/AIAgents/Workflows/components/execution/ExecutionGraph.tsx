@@ -21,6 +21,7 @@ import { formatDuration } from '../../utils/executionView';
 import { computeLayeredLayout } from '../../utils/executionLayout';
 import { withoutLoopBackEdges } from '../../utils/loopGraph';
 import { flattenGroups } from '../../utils/nodeGroups';
+import { LiveEdgeState, LiveRun, liveEdgeState } from '../../utils/liveRun';
 import { STATUS_STYLES } from './statusStyles';
 import ExecutionStatusNode, { ExecutionStatusNodeData } from './ExecutionStatusNode';
 
@@ -42,6 +43,12 @@ interface ExecutionGraphProps {
    * tested workflow's own designed positions (dimming the ones that did not run).
    */
   graphView?: 'executed' | 'full';
+  /**
+   * The test run in progress, shown live: every node of the workflow in its designed position,
+   * the running ones pulsing, and edges animated while data moves along them. `model` must be
+   * built from it (liveRunAsResponse).
+   */
+  liveRun?: LiveRun | null;
 }
 
 // Static so reactflow doesn't warn / remount nodes on every render.
@@ -51,6 +58,24 @@ const FIT_VIEW_OPTIONS = { padding: 0.2, maxZoom: 1.1, minZoom: 0.2 };
 const DEFAULT_EDGE_OPTIONS = {
   type: 'smoothstep',
   markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+};
+
+// Live view edge looks: blue and moving while data flows along it, green once taken.
+const LIVE_EDGE_COLORS: Record<Exclude<LiveEdgeState, 'idle'>, string> = {
+  flowing: '#3b82f6',
+  taken: '#22c55e',
+};
+
+const liveEdge = (edge: Edge, state: LiveEdgeState): Edge => {
+  if (state === 'idle') return { ...edge, animated: false, style: { ...edge.style, opacity: 0.4 } };
+  const color = LIVE_EDGE_COLORS[state];
+  return {
+    ...edge,
+    animated: state === 'flowing',
+    zIndex: state === 'flowing' ? 1 : 0,
+    style: { ...edge.style, stroke: color, strokeWidth: state === 'flowing' ? 2.5 : 1.75 },
+    markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16, color },
+  };
 };
 
 const OrderedFallbackList: React.FC<{
@@ -152,8 +177,12 @@ const ExecutionGraph: React.FC<ExecutionGraphProps> = ({
   model,
   selectedNodeId,
   onSelectNode,
-  graphView = 'executed',
+  graphView: requestedGraphView = 'executed',
+  liveRun = null,
 }) => {
+  const live = liveRun !== null;
+  // A live run shows the whole workflow, so nodes light up where the user placed them.
+  const graphView = live ? 'full' : requestedGraphView;
   const hasGraph = !!(workflow?.nodes?.length && workflow?.edges?.length);
 
   // The set of nodes that actually ran (present in the execution status map).
@@ -198,18 +227,25 @@ const ExecutionGraph: React.FC<ExecutionGraphProps> = ({
             durationMs: exec?.durationMs,
             order: exec?.order,
             runCount: exec?.runCount,
-            isSlowest: !!model.slowestNodeId && model.slowestNodeId === node.id,
+            isSlowest: !live && !!model.slowestNodeId && model.slowestNodeId === node.id,
             isSelected: selectedNodeId === node.id,
+            live,
           },
           draggable: false,
           connectable: false,
           selectable: true,
         };
       }),
-    [sourceNodes, positions, model, selectedNodeId]
+    [sourceNodes, positions, model, selectedNodeId, live]
   );
 
-  const displayEdges = useMemo<Edge[]>(() => sourceEdges.map((edge) => ({ ...edge, animated: false })), [sourceEdges]);
+  const displayEdges = useMemo<Edge[]>(
+    () =>
+      sourceEdges.map((edge) =>
+        liveRun ? liveEdge(edge, liveEdgeState(liveRun, edge)) : { ...edge, animated: false }
+      ),
+    [sourceEdges, liveRun]
+  );
 
   // Executed nodes in run order (1 → 2 → 3 …) for the bottom-right path stepper.
   const orderedNodeIds = useMemo(
@@ -220,19 +256,26 @@ const ExecutionGraph: React.FC<ExecutionGraphProps> = ({
     [model.nodes]
   );
 
-  const handleNodeClick = useMemo<NodeMouseHandler>(() => (_event, node) => onSelectNode(node.id), [onSelectNode]);
+  const handleNodeClick = useMemo<NodeMouseHandler>(
+    () => (_event, node) => {
+      // The node detail needs the finished run's data.
+      if (!live) onSelectNode(node.id);
+    },
+    [onSelectNode, live]
+  );
 
   // In the full view, frame the executed nodes (not the whole sparse canvas) so the run is
   // still readable; in the executed view every node ran, so fit them all.
   const handleInit = useCallback(
     (instance: ReactFlowInstance) => {
-      const executed = displayNodes.filter((n) => executedIds.has(n.id));
+      // A live run fits the whole workflow: the nodes still to run must stay in view.
+      const executed = live ? [] : displayNodes.filter((n) => executedIds.has(n.id));
       const toFit = executed.length ? executed : displayNodes;
       requestAnimationFrame(() => {
         instance.fitView({ padding: 0.2, minZoom: 0.2, maxZoom: 1.4, duration: 0, nodes: toFit });
       });
     },
-    [displayNodes, executedIds]
+    [displayNodes, executedIds, live]
   );
 
   if (!hasGraph) {
@@ -271,7 +314,7 @@ const ExecutionGraph: React.FC<ExecutionGraphProps> = ({
         >
           <Background />
           <Controls showInteractive={false} />
-          <PathStepper orderedNodeIds={orderedNodeIds} />
+          {!live && <PathStepper orderedNodeIds={orderedNodeIds} />}
         </ReactFlow>
       </ReactFlowProvider>
     </div>
